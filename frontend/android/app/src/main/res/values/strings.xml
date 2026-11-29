@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">إشراقة</string>
+    <string name="title_activity_main">إشراقة</string>
+    <string name="package_name">com.ishraqa.app</string>
+    <string name="custom_url_scheme">com.ishraqa.app</string>
+</resources>
