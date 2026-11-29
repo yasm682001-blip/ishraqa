@@ -1,0 +1,608 @@
+﻿import re
+import uuid
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.deps import get_current_user
+from app.core.rbac import ADMIN_ROLES, can_manage_unit, visible_unit_ids
+from app.models import (
+    Domain,
+    EducationalResource,
+    EducationalStage,
+    OrganizationalUnit,
+    PointsLedger,
+    ReviewLog,
+    UserProfile,
+    ZadCompletion,
+    ZadDailyItem,
+)
+from app.schemas_phase3 import (
+    ResourceCreate,
+    ResourceOut,
+    ResourceUpdate,
+    ReviewCreate,
+    ReviewLogOut,
+    ZadCompletionCreate,
+    ZadCompletionOut,
+    ZadDailyCreate,
+    ZadDailyOut,
+    ZadDailyUpdate,
+)
+from app.services.notification_service import notify_points_awarded
+
+router = APIRouter(prefix="/api/v1", tags=["phase-3"])
+CONTENT_ROLES = ADMIN_ROLES | {"content_editor"}
+REVIEW_ROLES = ADMIN_ROLES | {"sharia_reviewer"}
+MANAGER_ROLES = ADMIN_ROLES | {"sector_supervisor", "branch_supervisor", "educator"}
+UPLOAD_ROOT = Path(__file__).resolve().parents[2] / "uploads"
+UPLOAD_LIMIT = 20 * 1024 * 1024
+SAFE_PDF_KEY = re.compile(r"^[0-9a-f]{32}\.pdf$")
+
+
+def fail(status_code: int, detail: str) -> None:
+    raise HTTPException(status_code=status_code, detail=detail)
+
+
+def require_role(actor: UserProfile, roles: set[str], message: str) -> None:
+    if actor.role not in roles:
+        fail(403, message)
+
+
+def validate_domain_stage(db: Session, domain_id: str, stage_id: str | None) -> None:
+    if db.get(Domain, domain_id) is None:
+        fail(422, "ط§ظ„ظ…ط¬ط§ظ„ ط§ظ„طھط±ط¨ظˆظٹ ط؛ظٹط± ظ…ظˆط¬ظˆط¯")
+    if stage_id and db.get(EducationalStage, stage_id) is None:
+        fail(422, "ط§ظ„ظ…ط±ط­ظ„ط© ط§ظ„طھط±ط¨ظˆظٹط© ط؛ظٹط± ظ…ظˆط¬ظˆط¯ط©")
+
+
+def visible_item(item: ZadDailyItem | EducationalResource, actor: UserProfile) -> bool:
+    if actor.role in CONTENT_ROLES | REVIEW_ROLES:
+        return True
+    status_value = item.status
+    stage_id = item.stage_id
+    if status_value not in {"approved", "scheduled"}:
+        return False
+    if isinstance(item, ZadDailyItem) and item.target_date > date.today():
+        return False
+    if actor.role in MANAGER_ROLES:
+        return True
+    return stage_id is None or stage_id == actor.stage_id
+
+
+def resource_out(resource: EducationalResource) -> ResourceOut:
+    return ResourceOut(
+        id=resource.id,
+        title=resource.title,
+        description=resource.description,
+        domain_id=resource.domain_id,
+        stage_id=resource.stage_id,
+        resource_type=resource.resource_type,
+        external_url=resource.external_url,
+        storage_key=resource.storage_key,
+        file_url=f"/api/v1/resources/files/{resource.storage_key}" if resource.storage_key else None,
+        author=resource.author,
+        status=resource.status,
+        created_at=resource.created_at,
+        updated_at=resource.updated_at,
+    )
+
+
+def _ensure_item_editor(actor: UserProfile, item: ZadDailyItem | EducationalResource) -> None:
+    require_role(actor, CONTENT_ROLES, "ظ„ظ„ظ…ط­ط±ط± ط£ظˆ ط§ظ„ظ…ط´ط±ظپ ط§ظ„ط¹ط§ظ… ظپظ‚ط·")
+    editable_approved_ayah = (
+        isinstance(item, ZadDailyItem)
+        and item.content_type == "ayah"
+        and item.status in {"approved", "scheduled"}
+    )
+    if item.status != "draft" and not editable_approved_ayah:
+        fail(409, "ظ„ط§ ظٹظ…ظƒظ† طھط¹ط¯ظٹظ„ ظ…ط§ط¯ط© ط¨ط¹ط¯ ط¥ط±ط³ط§ظ„ظ‡ط§ ظ„ظ„ظ…ط±ط§ط¬ط¹ط© ط£ظˆ ط§ط¹طھظ…ط§ط¯ظ‡ط§")
+
+
+def _transition_review(
+    db: Session,
+    actor: UserProfile,
+    target_type: str,
+    target_id: str,
+    payload: ReviewCreate,
+) -> ZadDailyItem | EducationalResource:
+    require_role(actor, REVIEW_ROLES, "ظ…ط±ط§ط¬ط¹ط© ط§ظ„ظ…ط­طھظˆظ‰ ظ„ظ„ظ…ط±ط§ط¬ط¹ ط§ظ„ط´ط±ط¹ظٹ ط£ظˆ ط§ظ„ظ…ط´ط±ظپ ط§ظ„ط¹ط§ظ… ظپظ‚ط·")
+    model = ZadDailyItem if target_type == "zad_item" else EducationalResource
+    item = db.get(model, target_id)
+    if item is None:
+        fail(404, "ط§ظ„ظ…ط§ط¯ط© ط؛ظٹط± ظ…ظˆط¬ظˆط¯ط©")
+    if item.status != "pending_review":
+        fail(409, "ط§ظ„ظ…ط§ط¯ط© ظ„ظٹط³طھ ظپظٹ ظ‚ط§ط¦ظ…ط© ط§ظ†طھط¸ط§ط± ط§ظ„ظ…ط±ط§ط¬ط¹ط©")
+    item.status = {
+        "approved": "approved",
+        "needs_revision": "draft",
+        "rejected": "archived",
+    }[payload.decision]
+    item.updated_at = datetime.now(timezone.utc)
+    db.add(ReviewLog(
+        target_type=target_type,
+        target_id=target_id,
+        reviewer_id=actor.id,
+        decision=payload.decision,
+        notes=payload.notes,
+    ))
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+def upsert_zad_completion(
+    db: Session,
+    actor: UserProfile,
+    payload: ZadCompletionCreate,
+) -> tuple[ZadCompletion, bool]:
+    if actor.role != "youth":
+        fail(403, "طھط³ط¬ظٹظ„ ط¥طھظ…ط§ظ… ط²ط§ط¯ ط§ظ„ط·ط±ظٹظ‚ ظ…طھط§ط­ ظ„ظ„ط´ط§ط¨ ظ†ظپط³ظ‡ ظپظ‚ط·")
+    if payload.user_id and payload.user_id != actor.id:
+        fail(403, "ظ„ط§ ظٹظ…ظƒظ† طھط³ط¬ظٹظ„ ط¥طھظ…ط§ظ… ظ„ط´ط§ط¨ ط¢ط®ط±")
+    item = db.get(ZadDailyItem, payload.zad_item_id)
+    if (
+        item is None
+        or item.status not in {"approved", "scheduled"}
+        or item.target_date > date.today()
+        or (item.stage_id is not None and item.stage_id != actor.stage_id)
+    ):
+        fail(404, "ظ…ط§ط¯ط© ط²ط§ط¯ ط؛ظٹط± ظ…طھط§ط­ط© ظ„ظ‡ط°ط§ ط§ظ„ط­ط³ط§ط¨")
+    completion = db.get(ZadCompletion, payload.id) if payload.id else None
+    if completion is None:
+        completion = db.scalar(select(ZadCompletion).where(
+            ZadCompletion.user_id == actor.id,
+            ZadCompletion.zad_item_id == item.id,
+        ))
+    created = completion is None
+    was_completed = completion.is_completed if completion is not None else False
+    if completion is None:
+        completion = ZadCompletion(
+            id=payload.id or str(uuid.uuid4()),
+            user_id=actor.id,
+            zad_item_id=item.id,
+            created_by=actor.id,
+        )
+        db.add(completion)
+    elif completion.user_id != actor.id or completion.zad_item_id != item.id:
+        fail(409, "ظ…ط¹ط±ظ‘ظپ ط§ظ„ط¥طھظ…ط§ظ… ظ…ط±طھط¨ط· ط¨ط¨ظٹط§ظ†ط§طھ ظ…ط®طھظ„ظپط©")
+    elif completion.educator_verified and (
+        completion.reflection_answer != payload.reflection_answer
+        or completion.challenge_note != payload.challenge_note
+        or completion.share_with_educator != payload.share_with_educator
+    ):
+        completion.educator_verified = False
+    completion.reflection_answer = payload.reflection_answer
+    completion.share_with_educator = payload.share_with_educator
+    completion.challenge_note = payload.challenge_note
+    completion.is_favorite = payload.is_favorite
+    completion.is_completed = was_completed or payload.is_completed
+    if completion.is_completed and completion.completed_at is None:
+        completion.completed_at = datetime.now(timezone.utc)
+    db.flush()
+    if completion.is_completed and not was_completed and item.points_reward > 0:
+        existing_points = db.scalar(select(PointsLedger).where(PointsLedger.reference_id == completion.id))
+        if existing_points is None:
+            db.add(PointsLedger(
+                user_id=actor.id,
+                points=item.points_reward,
+                reason=f"ط¥طھظ…ط§ظ… ط²ط§ط¯ ط§ظ„ط·ط±ظٹظ‚: {item.title[:180]}",
+                reference_id=completion.id,
+                created_by=actor.id,
+            ))
+            notify_points_awarded(
+                db,
+                actor,
+                item.points_reward,
+                f"ط¥طھظ…ط§ظ… ط²ط§ط¯ ط§ظ„ط·ط±ظٹظ‚: {item.title[:180]}",
+                actor.id,
+            )
+    return completion, created
+
+
+@router.get("/zad/items", response_model=list[ZadDailyOut])
+def list_zad_items(
+    content_type: str | None = Query(default=None),
+    from_date: date | None = Query(default=None),
+    to_date: date | None = Query(default=None),
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    query = select(ZadDailyItem).order_by(ZadDailyItem.target_date.desc(), ZadDailyItem.created_at.desc())
+    if actor.role not in CONTENT_ROLES | REVIEW_ROLES:
+        query = query.where(
+            ZadDailyItem.status.in_(["approved", "scheduled"]),
+            or_(ZadDailyItem.target_date <= date.today(), ZadDailyItem.status == "scheduled"),
+        )
+        if actor.role not in MANAGER_ROLES:
+            query = query.where(
+                (ZadDailyItem.stage_id.is_(None)) | (ZadDailyItem.stage_id == actor.stage_id)
+            )
+    elif actor.role == "sharia_reviewer":
+        query = query.where(ZadDailyItem.status == "pending_review")
+    if content_type:
+        query = query.where(ZadDailyItem.content_type == content_type)
+    if from_date:
+        query = query.where(ZadDailyItem.target_date >= from_date)
+    if to_date:
+        query = query.where(ZadDailyItem.target_date <= to_date)
+    return db.scalars(query).all()
+
+
+@router.post("/zad/items", response_model=ZadDailyOut, status_code=201)
+def create_zad_item(
+    payload: ZadDailyCreate,
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    require_role(actor, CONTENT_ROLES, "ط¥ظ†ط´ط§ط، ظ…ط­طھظˆظ‰ ط²ط§ط¯ ظ„ظ„ظ…ط­ط±ط± ط£ظˆ ط§ظ„ظ…ط´ط±ظپ ط§ظ„ط¹ط§ظ… ظپظ‚ط·")
+    validate_domain_stage(db, payload.domain_id, payload.stage_id)
+    item = ZadDailyItem(**payload.model_dump(exclude={"id"}), id=payload.id, created_by=actor.id)
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+@router.patch("/zad/items/{item_id}", response_model=ZadDailyOut)
+def update_zad_item(
+    item_id: str,
+    payload: ZadDailyUpdate,
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    item = db.get(ZadDailyItem, item_id)
+    if item is None:
+        fail(404, "ظ…ط§ط¯ط© ط²ط§ط¯ ط؛ظٹط± ظ…ظˆط¬ظˆط¯ط©")
+    require_role(actor, CONTENT_ROLES, "ظ„ظ„ظ…ط­ط±ط± ط£ظˆ ط§ظ„ظ…ط´ط±ظپ ط§ظ„ط¹ط§ظ… ظپظ‚ط·")
+    editable_approved_ayah = item.content_type == "ayah" and item.status in {"approved", "scheduled"}
+    if item.status != "draft" and not editable_approved_ayah:
+        fail(409, "ظ„ط§ ظٹظ…ظƒظ† طھط¹ط¯ظٹظ„ ظ…ط§ط¯ط© ط¨ط¹ط¯ ط¥ط±ط³ط§ظ„ظ‡ط§ ظ„ظ„ظ…ط±ط§ط¬ط¹ط© ط£ظˆ ط§ط¹طھظ…ط§ط¯ظ‡ط§")
+    changes = payload.model_dump(exclude_unset=True)
+    if item.content_type == "ayah" and item.status in {"approved", "scheduled"}:
+        if changes.get("content_type", item.content_type) != "ayah":
+            fail(409, "ظ„ط§ ظٹظ…ظƒظ† طھط؛ظٹظٹط± ظ†ظˆط¹ ظ…ط§ط¯ط© ط§ظ„ط¢ظٹط© ط¨ط¹ط¯ ط§ط¹طھظ…ط§ط¯ظ‡ط§")
+        if changes.get("main_text", item.main_text) != item.main_text:
+            fail(409, "ظ†طµ ط§ظ„ط¢ظٹط© ط§ظ„ظ‚ط±ط¢ظ†ظٹط© ظ…ظ‚ظپظ„ ط¨ط¹ط¯ ط§ظ„ط§ط¹طھظ…ط§ط¯")
+    validate_domain_stage(db, changes.get("domain_id", item.domain_id), changes.get("stage_id", item.stage_id))
+    for key, value in changes.items():
+        setattr(item, key, str(value) if key == "domain_id" and value is not None else value)
+    item.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+@router.post("/zad/items/{item_id}/submit", response_model=ZadDailyOut)
+def submit_zad_item(
+    item_id: str,
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    require_role(actor, CONTENT_ROLES, "ط¥ط±ط³ط§ظ„ ط§ظ„ظ…ط­طھظˆظ‰ ظ„ظ„ظ…ط±ط§ط¬ط¹ط© ظ„ظ„ظ…ط­ط±ط± ط£ظˆ ط§ظ„ظ…ط´ط±ظپ ط§ظ„ط¹ط§ظ… ظپظ‚ط·")
+    item = db.get(ZadDailyItem, item_id)
+    if item is None:
+        fail(404, "ظ…ط§ط¯ط© ط²ط§ط¯ ط؛ظٹط± ظ…ظˆط¬ظˆط¯ط©")
+    if item.status != "draft":
+        fail(409, "ظ„ط§ ظٹظ…ظƒظ† ط¥ط±ط³ط§ظ„ ط§ظ„ظ…ط§ط¯ط© ظ„ظ„ظ…ط±ط§ط¬ط¹ط© ظ…ظ† ط­ط§ظ„طھظ‡ط§ ط§ظ„ط­ط§ظ„ظٹط©")
+    item.status = "pending_review"
+    item.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+@router.post("/zad/items/{item_id}/schedule", response_model=ZadDailyOut)
+def schedule_zad_item(
+    item_id: str,
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    require_role(actor, CONTENT_ROLES, "ط¬ط¯ظˆظ„ط© ط§ظ„ظ…ط­طھظˆظ‰ ظ„ظ„ظ…ط­ط±ط± ط£ظˆ ط§ظ„ظ…ط´ط±ظپ ط§ظ„ط¹ط§ظ… ظپظ‚ط·")
+    item = db.get(ZadDailyItem, item_id)
+    if item is None:
+        fail(404, "ظ…ط§ط¯ط© ط²ط§ط¯ ط؛ظٹط± ظ…ظˆط¬ظˆط¯ط©")
+    if item.status != "approved":
+        fail(409, "ظ„ط§ ظٹظ…ظƒظ† ط¬ط¯ظˆظ„ط© ظ…ط§ط¯ط© ط؛ظٹط± ظ…ط¹طھظ…ط¯ط©")
+    item.status = "scheduled"
+    item.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+@router.post("/zad/items/{item_id}/review", response_model=ZadDailyOut)
+def review_zad_item(
+    item_id: str,
+    payload: ReviewCreate,
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    return _transition_review(db, actor, "zad_item", item_id, payload)
+
+
+@router.post("/zad/items/{item_id}/archive", response_model=ZadDailyOut)
+def archive_zad_item(
+    item_id: str,
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    require_role(actor, CONTENT_ROLES, "ط£ط±ط´ظپط© ط§ظ„ظ…ط­طھظˆظ‰ ظ„ظ„ظ…ط­ط±ط± ط£ظˆ ط§ظ„ظ…ط´ط±ظپ ط§ظ„ط¹ط§ظ… ظپظ‚ط·")
+    item = db.get(ZadDailyItem, item_id)
+    if item is None:
+        fail(404, "ظ…ط§ط¯ط© ط²ط§ط¯ ط؛ظٹط± ظ…ظˆط¬ظˆط¯ط©")
+    item.status = "archived"
+    item.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+@router.get("/zad/completions", response_model=list[ZadCompletionOut])
+def list_zad_completions(
+    user_id: str | None = Query(default=None),
+    zad_item_id: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    query = select(ZadCompletion).where(ZadCompletion.status == "active").order_by(ZadCompletion.updated_at.desc())
+    if actor.role == "youth":
+        query = query.where(ZadCompletion.user_id == actor.id)
+    elif actor.role in MANAGER_ROLES:
+        query = query.join(UserProfile, UserProfile.id == ZadCompletion.user_id).where(
+            ZadCompletion.share_with_educator.is_(True)
+        )
+        scope = visible_unit_ids(db, actor)
+        if scope is not None:
+            query = query.where(UserProfile.unit_id.in_(scope))
+    else:
+        fail(403, "ظ„ط§ طھظ…ظ„ظƒ طµظ„ط§ط­ظٹط© ط¹ط±ط¶ ط¥طھظ…ط§ظ… ط²ط§ط¯ ط§ظ„ط·ط±ظٹظ‚")
+    if user_id:
+        if actor.role == "youth" and user_id != actor.id:
+            fail(403, "ظ„ط§ ظٹظ…ظƒظ† ط¹ط±ط¶ ط¥طھظ…ط§ظ… ط´ط§ط¨ ط¢ط®ط±")
+        query = query.where(ZadCompletion.user_id == user_id)
+    if zad_item_id:
+        query = query.where(ZadCompletion.zad_item_id == zad_item_id)
+    return db.scalars(query).all()
+
+
+@router.post("/zad/completions", response_model=ZadCompletionOut, status_code=201)
+def create_zad_completion(
+    payload: ZadCompletionCreate,
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    completion, _ = upsert_zad_completion(db, actor, payload)
+    db.commit()
+    db.refresh(completion)
+    return completion
+
+
+@router.patch("/zad/completions/{completion_id}/verify", response_model=ZadCompletionOut)
+def verify_zad_completion(
+    completion_id: str,
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    if actor.role not in MANAGER_ROLES:
+        fail(403, "ط§ظ„طھط­ظ‚ظ‚ ظ…ظ† ط§ظ„ط¥طھظ…ط§ظ… ظ„ظ„ظ…ط±ط¨ظٹ ط£ظˆ ط§ظ„ظ…ط´ط±ظپ ظپظ‚ط·")
+    completion = db.get(ZadCompletion, completion_id)
+    if completion is None:
+        fail(404, "ط³ط¬ظ„ ط§ظ„ط¥طھظ…ط§ظ… ط؛ظٹط± ظ…ظˆط¬ظˆط¯")
+    youth = db.get(UserProfile, completion.user_id)
+    if youth is None or not can_manage_unit(db, actor, youth.unit_id):
+        fail(403, "ط§ظ„ط´ط§ط¨ ط®ط§ط±ط¬ ظ†ط·ط§ظ‚ طµظ„ط§ط­ظٹطھظƒ")
+    if not completion.share_with_educator:
+        fail(403, "ظ„ظ… ظٹط´ط§ط±ظƒ ط§ظ„ط´ط§ط¨ طھط£ظ…ظ„ظ‡ ظ…ط¹ ط§ظ„ظ…ط±ط¨ظٹ")
+    completion.educator_verified = True
+    completion.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(completion)
+    return completion
+
+
+@router.get("/resources", response_model=list[ResourceOut])
+def list_resources(
+    resource_type: str | None = Query(default=None),
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    query = select(EducationalResource).order_by(EducationalResource.created_at.desc())
+    if actor.role not in CONTENT_ROLES | REVIEW_ROLES:
+        query = query.where(
+            EducationalResource.status.in_(["approved", "scheduled"]),
+        )
+        if actor.role not in MANAGER_ROLES:
+            query = query.where(
+                (EducationalResource.stage_id.is_(None)) | (EducationalResource.stage_id == actor.stage_id)
+            )
+    elif actor.role == "sharia_reviewer":
+        query = query.where(EducationalResource.status == "pending_review")
+    if resource_type:
+        query = query.where(EducationalResource.resource_type == resource_type)
+    return [resource_out(resource) for resource in db.scalars(query).all()]
+
+
+@router.post("/resources", response_model=ResourceOut, status_code=201)
+def create_resource(
+    payload: ResourceCreate,
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    require_role(actor, CONTENT_ROLES, "ط¥ظ†ط´ط§ط، ظ…ظˆط§ط±ط¯ ط§ظ„ظ…ظƒطھط¨ط© ظ„ظ„ظ…ط­ط±ط± ط£ظˆ ط§ظ„ظ…ط´ط±ظپ ط§ظ„ط¹ط§ظ… ظپظ‚ط·")
+    if not payload.external_url and not payload.storage_key:
+        fail(422, "ط£ط¶ظپ ط±ط§ط¨ط·ظ‹ط§ ط®ط§ط±ط¬ظٹظ‹ط§ ط£ظˆ ظ…ظ„ظپ PDF ظ…ط±ظپظˆط¹ظ‹ط§")
+    validate_domain_stage(db, payload.domain_id, payload.stage_id)
+    if payload.storage_key and not (UPLOAD_ROOT / payload.storage_key).is_file():
+        fail(422, "ط§ظ„ظ…ظ„ظپ ط§ظ„ظ…ط±ظپظˆط¹ ط؛ظٹط± ظ…ظˆط¬ظˆط¯")
+    values = payload.model_dump(exclude={"id"})
+    if values["external_url"] is not None:
+        values["external_url"] = str(values["external_url"])
+    resource = EducationalResource(**values, id=payload.id, created_by=actor.id)
+    db.add(resource)
+    db.commit()
+    db.refresh(resource)
+    return resource_out(resource)
+
+
+@router.patch("/resources/{resource_id}", response_model=ResourceOut)
+def update_resource(
+    resource_id: str,
+    payload: ResourceUpdate,
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    resource = db.get(EducationalResource, resource_id)
+    if resource is None:
+        fail(404, "ط§ظ„ظ…ظˆط±ط¯ ط§ظ„طھط±ط¨ظˆظٹ ط؛ظٹط± ظ…ظˆط¬ظˆط¯")
+    _ensure_item_editor(actor, resource)
+    changes = payload.model_dump(exclude_unset=True)
+    if "external_url" in changes and changes["external_url"] is not None:
+        changes["external_url"] = str(changes["external_url"])
+    validate_domain_stage(db, changes.get("domain_id", resource.domain_id), changes.get("stage_id", resource.stage_id))
+    if changes.get("storage_key") and not (UPLOAD_ROOT / changes["storage_key"]).is_file():
+        fail(422, "ط§ظ„ظ…ظ„ظپ ط§ظ„ظ…ط±ظپظˆط¹ ط؛ظٹط± ظ…ظˆط¬ظˆط¯")
+    for key, value in changes.items():
+        setattr(resource, key, value)
+    resource.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(resource)
+    return resource_out(resource)
+
+
+@router.post("/resources/{resource_id}/submit", response_model=ResourceOut)
+def submit_resource(
+    resource_id: str,
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    require_role(actor, CONTENT_ROLES, "ط¥ط±ط³ط§ظ„ ط§ظ„ظ…ظˆط±ط¯ ظ„ظ„ظ…ط±ط§ط¬ط¹ط© ظ„ظ„ظ…ط­ط±ط± ط£ظˆ ط§ظ„ظ…ط´ط±ظپ ط§ظ„ط¹ط§ظ… ظپظ‚ط·")
+    resource = db.get(EducationalResource, resource_id)
+    if resource is None:
+        fail(404, "ط§ظ„ظ…ظˆط±ط¯ ط§ظ„طھط±ط¨ظˆظٹ ط؛ظٹط± ظ…ظˆط¬ظˆط¯")
+    if resource.status != "draft":
+        fail(409, "ظ„ط§ ظٹظ…ظƒظ† ط¥ط±ط³ط§ظ„ ط§ظ„ظ…ظˆط±ط¯ ظ„ظ„ظ…ط±ط§ط¬ط¹ط© ظ…ظ† ط­ط§ظ„طھظ‡ ط§ظ„ط­ط§ظ„ظٹط©")
+    resource.status = "pending_review"
+    resource.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(resource)
+    return resource_out(resource)
+
+
+@router.post("/resources/{resource_id}/review", response_model=ResourceOut)
+def review_resource(
+    resource_id: str,
+    payload: ReviewCreate,
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    return resource_out(_transition_review(db, actor, "resource", resource_id, payload))
+
+
+@router.post("/resources/{resource_id}/schedule", response_model=ResourceOut)
+def schedule_resource(
+    resource_id: str,
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    require_role(actor, CONTENT_ROLES, "ط¬ط¯ظˆظ„ط© ط§ظ„ظ…ظˆط±ط¯ ظ„ظ„ظ…ط­ط±ط± ط£ظˆ ط§ظ„ظ…ط´ط±ظپ ط§ظ„ط¹ط§ظ… ظپظ‚ط·")
+    resource = db.get(EducationalResource, resource_id)
+    if resource is None:
+        fail(404, "ط§ظ„ظ…ظˆط±ط¯ ط§ظ„طھط±ط¨ظˆظٹ ط؛ظٹط± ظ…ظˆط¬ظˆط¯")
+    if resource.status != "approved":
+        fail(409, "ظ„ط§ ظٹظ…ظƒظ† ط¬ط¯ظˆظ„ط© ظ…ظˆط±ط¯ ط؛ظٹط± ظ…ط¹طھظ…ط¯")
+    resource.status = "scheduled"
+    resource.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(resource)
+    return resource_out(resource)
+
+
+@router.post("/resources/upload")
+async def upload_resource_file(
+    file: UploadFile = File(...),
+    actor: UserProfile = Depends(get_current_user),
+):
+    require_role(actor, CONTENT_ROLES, "ط±ظپط¹ ط§ظ„ظ…ظ„ظپط§طھ ظ„ظ„ظ…ط­ط±ط± ط£ظˆ ط§ظ„ظ…ط´ط±ظپ ط§ظ„ط¹ط§ظ… ظپظ‚ط·")
+    if file.content_type != "application/pdf":
+        fail(415, "ظٹظڈط³ظ…ط­ ط¨ط±ظپط¹ ظ…ظ„ظپط§طھ PDF ظپظ‚ط·")
+    content = await file.read(UPLOAD_LIMIT + 1)
+    if len(content) > UPLOAD_LIMIT:
+        fail(413, "ط­ط¬ظ… ط§ظ„ظ…ظ„ظپ ظٹطھط¬ط§ظˆط² ط§ظ„ط­ط¯ ط§ظ„ظ…ط³ظ…ظˆط­ (20 ظ…ظٹط؛ط§ط¨ط§ظٹطھ)")
+    if not content.startswith(b"%PDF-"):
+        fail(415, "ظ…ط­طھظˆظ‰ ط§ظ„ظ…ظ„ظپ ظ„ظٹط³ ظ…ظ„ظپ PDF طµط§ظ„ط­ظ‹ط§")
+    UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+    storage_key = f"{uuid.uuid4().hex}.pdf"
+    destination = (UPLOAD_ROOT / storage_key).resolve()
+    if destination.parent != UPLOAD_ROOT.resolve():
+        fail(400, "ظ…ط³ط§ط± ط§ظ„ظ…ظ„ظپ ط؛ظٹط± طµط§ظ„ط­")
+    temporary = destination.with_suffix(".tmp")
+    try:
+        temporary.write_bytes(content)
+        temporary.replace(destination)
+    except OSError as error:
+        temporary.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail="طھط¹ط°ط± ط­ظپط¸ ط§ظ„ظ…ظ„ظپ ط§ظ„ظ…ط±ظپظˆط¹") from error
+    return {"storage_key": storage_key, "file_url": f"/api/v1/resources/files/{storage_key}"}
+
+
+@router.get("/resources/files/{storage_key}")
+def download_resource_file(
+    storage_key: str,
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    if not SAFE_PDF_KEY.fullmatch(storage_key):
+        fail(404, "ط§ظ„ظ…ظ„ظپ ط؛ظٹط± ظ…ظˆط¬ظˆط¯")
+    resource = db.scalar(select(EducationalResource).where(EducationalResource.storage_key == storage_key))
+    if resource is None:
+        fail(404, "ط§ظ„ظ…ظ„ظپ ط؛ظٹط± ظ…ظˆط¬ظˆط¯")
+    if not visible_item(resource, actor):
+        fail(404, "ط§ظ„ظ…ظ„ظپ ط؛ظٹط± ظ…ظˆط¬ظˆط¯")
+    path = (UPLOAD_ROOT / storage_key).resolve()
+    if path.parent != UPLOAD_ROOT.resolve() or not path.is_file():
+        fail(404, "ط§ظ„ظ…ظ„ظپ ط؛ظٹط± ظ…ظˆط¬ظˆط¯")
+    return FileResponse(
+        path,
+        media_type="application/pdf",
+        filename=f"ishraqa-resource-{resource.id}.pdf",
+        content_disposition_type="attachment",
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
+
+
+@router.post("/resources/{resource_id}/archive", response_model=ResourceOut)
+def archive_resource(
+    resource_id: str,
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    require_role(actor, CONTENT_ROLES, "ط£ط±ط´ظپط© ط§ظ„ظ…ظˆط§ط±ط¯ ظ„ظ„ظ…ط­ط±ط± ط£ظˆ ط§ظ„ظ…ط´ط±ظپ ط§ظ„ط¹ط§ظ… ظپظ‚ط·")
+    resource = db.get(EducationalResource, resource_id)
+    if resource is None:
+        fail(404, "ط§ظ„ظ…ظˆط±ط¯ ط§ظ„طھط±ط¨ظˆظٹ ط؛ظٹط± ظ…ظˆط¬ظˆط¯")
+    resource.status = "archived"
+    resource.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(resource)
+    return resource_out(resource)
+
+
+@router.get("/reviews", response_model=list[ReviewLogOut])
+def list_reviews(
+    target_type: str = Query(pattern="^(zad_item|resource)$"),
+    target_id: str = Query(min_length=1, max_length=36),
+    db: Session = Depends(get_db),
+    actor: UserProfile = Depends(get_current_user),
+):
+    require_role(actor, CONTENT_ROLES | REVIEW_ROLES, "ط³ط¬ظ„ ط§ظ„ظ…ط±ط§ط¬ط¹ط© ظ…طھط§ط­ ظ„ظپط±ظٹظ‚ ط§ظ„ظ…ط­طھظˆظ‰ ظˆط§ظ„ظ…ط±ط§ط¬ط¹ط©")
+    return db.scalars(
+        select(ReviewLog)
+        .where(ReviewLog.target_type == target_type, ReviewLog.target_id == target_id)
+        .order_by(ReviewLog.created_at.desc())
+    ).all()
